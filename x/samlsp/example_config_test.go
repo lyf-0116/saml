@@ -110,6 +110,7 @@ func ExampleWithServiceProvider() {
 			// This IdP signs only its assertions and encrypts them with
 			// AES-CBC, which the default hardening refuses.
 			sp.RequireSignedResponseForCBC = false
+			log.Printf("SAML: accepting a CBC-encrypted assertion in an unsigned Response") // audit
 		}),
 	)
 	if err != nil {

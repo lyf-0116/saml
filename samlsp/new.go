@@ -13,6 +13,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -79,11 +80,13 @@ type Options struct {
 	// refused, as saml-core §2.5.1.1 requires. It is off by default.
 	RejectUnknownConditions bool
 
-	// RequireSignedResponseForCBC sets
-	// saml.ServiceProvider.RequireSignedResponseForCBC: if true, an
-	// EncryptedAssertion encrypted with a CBC block cipher is decrypted
-	// only if the Response carrying it is signed, as the saml-core errata
-	// (E93) recommend. It is off by default.
+	// RequireSignedResponseForCBC is deprecated and has no effect:
+	// DefaultServiceProvider always sets
+	// saml.ServiceProvider.RequireSignedResponseForCBC. To accept an IdP
+	// that signs only its assertions and encrypts them with AES-CBC, pass
+	// WithServiceProvider to New and turn the setting off there.
+	//
+	// Deprecated: use WithServiceProvider.
 	RequireSignedResponseForCBC bool
 
 	// LimitRelayStateLength sets saml.ServiceProvider.LimitRelayStateLength:
@@ -440,13 +443,17 @@ func DefaultServiceProvider(opts Options) saml.ServiceProvider {
 		LogoutBindings:          opts.LogoutBindings,
 
 		AssertionConsumerServiceBindings: opts.AssertionConsumerServiceBindings,
-		RequireSignedResponseForCBC:      opts.RequireSignedResponseForCBC,
-		IgnoreCertificateExpiry:          opts.IgnoreCertificateExpiry,
-		RejectExpiredIDPMetadata:         opts.RejectExpiredIDPMetadata,
-		SignMetadata:                     opts.SignMetadata,
-		RequireStandardArtifacts:         opts.RequireStandardArtifacts,
-		ReplayCache:                      opts.ReplayCache,
-		Clock:                            opts.Clock,
+		// CBC does not authenticate the ciphertext. Require a signed Response
+		// before decrypting it (saml-core errata E93), unless the caller
+		// explicitly turns the check off with WithServiceProvider for an IdP
+		// that signs only assertions.
+		RequireSignedResponseForCBC: true,
+		IgnoreCertificateExpiry:     opts.IgnoreCertificateExpiry,
+		RejectExpiredIDPMetadata:    opts.RejectExpiredIDPMetadata,
+		SignMetadata:                opts.SignMetadata,
+		RequireStandardArtifacts:    opts.RequireStandardArtifacts,
+		ReplayCache:                 opts.ReplayCache,
+		Clock:                       opts.Clock,
 	}
 }
 
@@ -546,13 +553,27 @@ func DefaultAssertionHandler(_ Options) NopAssertionHandler {
 	return NopAssertionHandler{}
 }
 
+// Option customizes the Middleware that New returns.
+type Option func(*Middleware) error
+
+// WithServiceProvider returns an Option that calls fn with the Middleware's
+// ServiceProvider after the defaults have been set. Use it to change settings
+// that Options does not expose, and to explicitly turn off a hardening check
+// for an IdP that needs it.
+func WithServiceProvider(fn func(sp *saml.ServiceProvider)) Option {
+	return func(m *Middleware) error {
+		fn(&m.ServiceProvider)
+		return nil
+	}
+}
+
 // New creates a new Middleware with the default providers for the
 // given options.
 //
 // You can customize the behavior of the middleware in more detail by
 // replacing and/or changing Session, RequestTracker, LogoutRequestTracker
 // and ServiceProvider in the returned Middleware.
-func New(opts Options) (*Middleware, error) {
+func New(opts Options, options ...Option) (*Middleware, error) {
 	if err := checkSigningKey(opts); err != nil {
 		return nil, err
 	}
@@ -569,6 +590,14 @@ func New(opts Options) (*Middleware, error) {
 	if opts.UseArtifactResponse {
 		m.ResponseBinding = saml.HTTPArtifactBinding
 	}
+	for _, option := range options {
+		if option == nil {
+			continue
+		}
+		if err := option(m); err != nil {
+			return nil, err
+		}
+	}
 	if err := applyBindingOptions(m, opts); err != nil {
 		return nil, err
 	}
@@ -578,5 +607,9 @@ func New(opts Options) (*Middleware, error) {
 		return nil, fmt.Errorf("samlsp: AssertionConsumerServiceBindings must include the response binding %q (set UseArtifactResponse or UseSimpleSignResponse to match)", m.ResponseBinding)
 	}
 
+	if !m.ServiceProvider.RequireSignedResponseForCBC {
+		log.Printf("WARNING: samlsp: RequireSignedResponseForCBC is disabled; " +
+			"AES-CBC assertions in unsigned Responses are decrypted without integrity protection (saml-core errata E93)")
+	}
 	return m, nil
 }

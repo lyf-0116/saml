@@ -291,6 +291,10 @@ func (sp *ServiceProvider) parseAttributeQueryResponse(soapResponseXML []byte, q
 	if responseSigned {
 		// Read the Response, and its assertions, from what the signature covers.
 		responseEl = signedResponseEl
+	} else if err := sp.checkResponseCBCIntegrity(responseEl, false); err != nil {
+		// Refuse a CBC-encrypted assertion before validating or decrypting
+		// anything else in an unsigned Response (saml-core errata E93).
+		return nil, err
 	}
 
 	var response Response
@@ -431,9 +435,6 @@ func (sp *ServiceProvider) attributeQueryAssertions(responseEl, receivedEl *etre
 	}
 
 	for _, encryptedAssertionEl := range encryptedAssertionEls {
-		if err := sp.checkCBCIntegrity(encryptedAssertionEl, !signatureRequired); err != nil {
-			return nil, err
-		}
 		assertionEl, err := sp.decryptElement(encryptedAssertionEl)
 		if err != nil {
 			return nil, classify(fmt.Errorf("failed to decrypt EncryptedAssertion: %w", err), ErrDecryptionFailed)

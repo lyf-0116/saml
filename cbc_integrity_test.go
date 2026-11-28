@@ -122,6 +122,22 @@ func TestRequireSignedResponseForCBC(t *testing.T) {
 	})
 }
 
+// The check runs as soon as the Response's authentication is known, before
+// any other part of an unsigned Response is validated.
+func TestRequireSignedResponseForCBCAtParseEntry(t *testing.T) {
+	e := spcovSetup(t)
+	e.sp.RequireSignedResponseForCBC = true
+
+	responseEl := unsignedResponseWith(e, e.cbcGarbage(t, xmlenc.AES128CBC.Algorithm()))
+	attr := responseEl.SelectAttr("InResponseTo")
+	assert.Assert(t, attr != nil)
+	attr.Value = "not-the-request"
+
+	_, err := e.cbcParse(t, e.sp, responseEl)
+	assertCBCRefused(t, err)
+	assert.Check(t, !errors.Is(spcovPrivateErr(t, err), ErrRequestIDMismatch))
+}
+
 func TestRequireSignedResponseForCBCArtifactResponse(t *testing.T) {
 	e := spcovSetup(t)
 	e.sp.RequireSignedResponseForCBC = true

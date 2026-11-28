@@ -269,18 +269,21 @@ An identity provider's back-channel requests, to the SOAP endpoints in service p
 
 ### Hardening
 
-The `saml.ServiceProvider` that `x/samlsp` builds turns on checks that the core package leaves off for compatibility. It validates the authentication context, and refuses unknown conditions, AES-CBC encrypted assertions in unsigned Responses, SHA-1 signatures, expired IDP metadata, non-standard artifacts, and requests whose RelayState is longer than the 80 bytes the bindings allow.
+The `saml.ServiceProvider` that `x/samlsp` builds turns on checks that the core package leaves off for compatibility. It validates the authentication context, and refuses unknown conditions, AES-CBC encrypted assertions in unsigned Responses, SHA-1 signatures, expired IDP metadata, non-standard artifacts, and requests whose RelayState is longer than the 80 bytes the bindings allow. The older `samlsp.DefaultServiceProvider` also requires a signed Response before decrypting a CBC-encrypted assertion by default.
 
 Each accepted assertion and resolved artifact (and, with `x/samlsp/slo`, each logout request and logout response) is recorded until it expires, and refused if it comes again. By default the record is kept in memory, in a `replay.Memory` (`github.com/crewjam/saml/x/samlsp/replay`), which protects a single process; pass `samlsp.WithReplayState` a record that all processes share when there are several.
 
-Some IDPs need a check relaxed. Microsoft Entra ID with token encryption, and Okta with an encrypted assertion, sign the assertion but not the Response, and encrypt with AES-CBC; older IDPs sign with SHA-1. Relax only the check the IDP needs:
+Some IDPs need a check relaxed. Microsoft Entra ID with token encryption, and Okta with an encrypted assertion, sign the assertion but not the Response, and encrypt with AES-CBC; older IDPs sign with SHA-1. Relax only the check the IDP needs, through an explicit callback, and log the downgrade as an audit event:
 
 ```golang
 config, err := samlsp.New(entityID, idp, samlsp.WithSigningKey(key, cert),
 	samlsp.WithServiceProvider(func(sp *saml.ServiceProvider) {
 		sp.RequireSignedResponseForCBC = false // this IDP signs only assertions
+		log.Printf("SAML: accepting a CBC-encrypted assertion in an unsigned Response") // audit
 	}))
 ```
+
+The older `samlsp.New` takes the same callback as an option: `samlsp.New(opts, samlsp.WithServiceProvider(...))`. It logs a warning when the check is disabled.
 
 ### More
 

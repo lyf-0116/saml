@@ -85,7 +85,11 @@ func NewMiddlewareTest(t *testing.T) *MiddlewareTest {
 	}
 
 	var err error
-	test.Middleware, err = New(opts)
+	// The captured testshib Response is unsigned and carries a CBC-encrypted
+	// assertion, like the IdPs that need this hardening check relaxed.
+	test.Middleware, err = New(opts, WithServiceProvider(func(sp *saml.ServiceProvider) {
+		sp.RequireSignedResponseForCBC = false
+	}))
 	if err != nil {
 		panic(err)
 	}

@@ -347,9 +347,13 @@ type ServiceProvider struct {
 	// so it is not affected. ParseXMLAttributeQueryResponse applies it to
 	// the Response the attribute authority sends.
 	//
-	// It is off by default, because many IdPs sign only the assertion and
-	// encrypt it with AES-CBC; with it on, configure the IdP to sign the
-	// Response or to encrypt with AES-GCM.
+	// It is off by default in this package for compatibility: many IdPs sign
+	// only the assertion and encrypt it with AES-CBC. The samlsp and x/samlsp
+	// packages turn it on. An IdP that needs it off must be allowed
+	// explicitly (samlsp.WithServiceProvider, or
+	// x/samlsp.WithServiceProvider), and that downgrade should be logged as an
+	// audit event. Have the IdP sign the Response or encrypt with AES-GCM
+	// instead when possible.
 	RequireSignedResponseForCBC bool
 
 	// ValidateUnknownConditions, if set, decides an assertion whose
@@ -1938,6 +1942,16 @@ func (sp *ServiceProvider) parseReceivedResponse(responseEl, receivedEl *etree.E
 		return nil, err
 	}
 
+	// Refuse a CBC-encrypted assertion in a Response that nothing has
+	// authenticated before anything else looks at, or decrypts, that
+	// assertion. A signature on the assertion inside the encryption is only
+	// checked after decryption and therefore does not count (saml-core
+	// errata E93).
+	responseAuthenticated := responseHasSignature || signatureRequirement == signatureNotRequired
+	if err := sp.checkResponseCBCIntegrity(responseEl, responseAuthenticated); err != nil {
+		return nil, err
+	}
+
 	encryptedAssertionEls, err := findChildren(responseEl, "urn:oasis:names:tc:SAML:2.0:assertion", "EncryptedAssertion")
 	if err != nil {
 		return nil, err
@@ -2117,13 +2131,13 @@ var cbcAlgorithms = map[string]bool{
 	xmlenc.TripleDES.Algorithm(): true,
 }
 
-// checkCBCIntegrity implements RequireSignedResponseForCBC: it refuses
-// encryptedEl, an EncryptedAssertion, if one of its EncryptedData children
-// is encrypted with a CBC block cipher and responseAuthenticated is false,
-// that is, nothing authenticated the message carrying it before decryption.
-// It only reads the EncryptionMethod, so nothing is decrypted.
-func (sp *ServiceProvider) checkCBCIntegrity(encryptedEl *etree.Element, responseAuthenticated bool) error {
-	if !sp.RequireSignedResponseForCBC || responseAuthenticated {
+// checkCBCIntegrity implements RequireSignedResponseForCBC for encryptedEl,
+// an EncryptedAssertion that nothing authenticated before decryption: it
+// refuses the EncryptedAssertion if one of its EncryptedData children is
+// encrypted with a CBC block cipher. It only reads the EncryptionMethod, so
+// nothing is decrypted.
+func (sp *ServiceProvider) checkCBCIntegrity(encryptedEl *etree.Element) error {
+	if !sp.RequireSignedResponseForCBC {
 		return nil
 	}
 	for _, encryptedDataEl := range encryptedEl.ChildElements() {
@@ -2142,9 +2156,35 @@ func (sp *ServiceProvider) checkCBCIntegrity(encryptedEl *etree.Element, respons
 	return nil
 }
 
+// checkResponseCBCIntegrity applies checkCBCIntegrity to every
+// EncryptedAssertion of responseEl. It is called as soon as the Response's
+// own signature (or the signature of the ArtifactResponse that carries it,
+// or an HTTP-POST-SimpleSign signature) has been checked, before any other
+// part of the Response is validated or decrypted.
+func (sp *ServiceProvider) checkResponseCBCIntegrity(responseEl *etree.Element, responseAuthenticated bool) error {
+	if !sp.RequireSignedResponseForCBC || responseAuthenticated {
+		return nil
+	}
+	encryptedAssertionEls, err := findChildren(responseEl, "urn:oasis:names:tc:SAML:2.0:assertion", "EncryptedAssertion")
+	if err != nil {
+		return err
+	}
+	for _, encryptedAssertionEl := range encryptedAssertionEls {
+		if err := sp.checkCBCIntegrity(encryptedAssertionEl); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (sp *ServiceProvider) parseEncryptedAssertion(encryptedAssertionEl *etree.Element, possibleRequestIDs []string, now time.Time, signatureRequirement signatureRequirement) (*Assertion, error) {
-	if err := sp.checkCBCIntegrity(encryptedAssertionEl, signatureRequirement != signatureRequired); err != nil {
-		return nil, err
+	// parseReceivedResponse has already checked this before validating the
+	// Response. Keep the check here as well for callers that decrypt an
+	// assertion from an unsigned message directly.
+	if signatureRequirement == signatureRequired {
+		if err := sp.checkCBCIntegrity(encryptedAssertionEl); err != nil {
+			return nil, err
+		}
 	}
 	assertionEl, err := sp.decryptElement(encryptedAssertionEl)
 	if err != nil {

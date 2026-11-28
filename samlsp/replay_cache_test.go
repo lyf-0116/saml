@@ -177,7 +177,10 @@ func TestMiddlewareRefusesReplayedResponse(t *testing.T) {
 		Certificate: test.Certificate,
 		IDPMetadata: test.Middleware.ServiceProvider.IDPMetadata,
 		ReplayCache: NewMemoryReplayCache(10),
-	})
+	}, WithServiceProvider(func(sp *saml.ServiceProvider) {
+		// The captured testshib Response is unsigned and CBC-encrypted.
+		sp.RequireSignedResponseForCBC = false
+	}))
 	assert.NilError(t, err)
 	m.ServiceProvider.MetadataURL.Path = "/saml2/metadata"
 	m.ServiceProvider.AcsURL.Path = "/saml2/acs"

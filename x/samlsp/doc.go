@@ -121,8 +121,8 @@
 // Microsoft Entra ID with token encryption, and Okta with an encrypted
 // assertion, sign the assertion but not the Response, and encrypt with
 // AES-CBC. Relax RequireSignedResponseForCBC for them, or have the IdP
-// sign the Response. Older IdPs that sign with SHA-1 need
-// RejectSHA1Signatures relaxed.
+// sign the Response, and log the downgrade as an audit event. Older IdPs
+// that sign with SHA-1 need RejectSHA1Signatures relaxed.
 //
 // # Replay protection
 //
