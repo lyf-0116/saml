@@ -194,9 +194,16 @@ func (c *Config) Response(ctx context.Context, req *AuthnRequest, subject Subjec
 		CreateTime:           subject.AuthnInstant,
 		AuthnContextClassRef: string(subject.AuthnContextClassRef),
 	}
+	// DefaultAssertionMaker now enforces an explicitly requested
+	// AttributeConsumingServiceIndex. Response applies that policy only
+	// with ReleaseRequestedAttributesOnly, so keep it out of the
+	// assertion maker and resolve it below.
+	attributeIndex := ireq.Request.AttributeConsumingServiceIndex
+	ireq.Request.AttributeConsumingServiceIndex = ""
 	if err := (saml.DefaultAssertionMaker{}).MakeAssertion(ireq, session); err != nil {
 		return nil, err
 	}
+	ireq.Request.AttributeConsumingServiceIndex = attributeIndex
 	a := ireq.Assertion
 	// DefaultAssertionMaker makes attributes of its own from the fields of
 	// the Session, which are left empty: the subject's are the only ones.
@@ -208,6 +215,7 @@ func (c *Config) Response(ctx context.Context, req *AuthnRequest, subject Subjec
 			return nil, err
 		}
 		attrs = FilterAttributes(requested, attrs)
+		auditAttributeRelease(ireq.IDP, req.ServiceProvider, req.AttributeConsumingServiceIndex, requested, attrs)
 	}
 	if len(attrs) > 0 {
 		a.AttributeStatements = []saml.AttributeStatement{{Attributes: samlAttributes(attrs)}}

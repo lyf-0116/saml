@@ -902,6 +902,19 @@ func (idp *IdentityProvider) ServeSSO(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The SP's metadata may have been refreshed while the user logged in.
+	// Resolve it again before the assertion is made, so that attributes
+	// selected by an AttributeConsumingService come from the metadata that
+	// is current now, and an ACS that has gone is not used.
+	if err := req.refreshServiceProvider(); err != nil {
+		if statusErr := req.validationErrorResponse(err); statusErr != nil {
+			idp.sendStatusError(w, r, req, statusErr)
+			return
+		}
+		idp.onError(w, r, http.StatusBadRequest, fmt.Errorf("failed to refresh service provider metadata: %w", err))
+		return
+	}
+
 	// Only now is the request used up: GetSession may have shown a login
 	// form that sends the same request again.
 	if err := req.consume(); err != nil {
@@ -965,6 +978,15 @@ func (idp *IdentityProvider) ServeIDPInitiated(w http.ResponseWriter, r *http.Re
 	if session == nil {
 		// If GetSession returns nil, it must have written an HTTP response, per the interface
 		// (this is probably because it drew a login form or something)
+		return
+	}
+
+	if err := req.refreshServiceProvider(); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, ErrUnknownServiceProvider) {
+			status = http.StatusNotFound
+		}
+		idp.onError(w, r, status, fmt.Errorf("failed to refresh service provider metadata: %w", err))
 		return
 	}
 
@@ -1321,6 +1343,48 @@ func (req *IdpAuthnRequest) resolveServiceProvider() error {
 	return nil
 }
 
+// refreshServiceProvider looks the service provider up again and resolves
+// its assertion consumer service, without reading or verifying the request
+// again. ServeSSO and ServeIDPInitiated call it after the user has logged
+// in, as the SP's metadata may have been refreshed while they did. It keeps
+// the response and attribute selection on the current metadata rather than
+// a descriptor captured when the request arrived.
+func (req *IdpAuthnRequest) refreshServiceProvider() error {
+	if req.IDP == nil || req.IDP.ServiceProviderProvider == nil {
+		return nil
+	}
+	serviceProviderID := ""
+	if req.ServiceProviderMetadata != nil {
+		serviceProviderID = req.ServiceProviderMetadata.EntityID
+	}
+	if serviceProviderID == "" && req.Request.Issuer != nil {
+		serviceProviderID = req.Request.Issuer.Value
+	}
+	if serviceProviderID == "" {
+		return nil
+	}
+
+	serviceProvider, err := req.IDP.ServiceProviderProvider.GetServiceProvider(req.HTTPRequest, serviceProviderID)
+	if errors.Is(err, os.ErrNotExist) {
+		return classify(fmt.Errorf("cannot handle request from unknown service provider %s", serviceProviderID), ErrUnknownServiceProvider, os.ErrNotExist)
+	} else if err != nil {
+		return fmt.Errorf("cannot find service provider %s: %w", serviceProviderID, err)
+	}
+	if serviceProvider == nil {
+		return classify(fmt.Errorf("cannot find service provider %s", serviceProviderID), ErrUnknownServiceProvider)
+	}
+	req.ServiceProviderMetadata = serviceProvider
+
+	if err := req.getACSEndpoint(); err != nil {
+		if errors.Is(err, errUnsupportedACSBinding) {
+			return fmt.Errorf("cannot find assertion consumer service after refreshing service provider metadata: %w", err)
+		}
+		return classify(fmt.Errorf("cannot find assertion consumer service after refreshing service provider metadata: %w", err),
+			ErrUnknownAssertionConsumerService)
+	}
+	return nil
+}
+
 // getACSEndpoint finds the AssertionConsumerService endpoint the response is
 // sent to and sets SPSSODescriptor and ACSEndpoint.
 //
@@ -1503,6 +1567,14 @@ var nonAlphanumeric = regexp.MustCompile("[^A-Za-z0-9]+")
 
 // DefaultAssertionMaker produces a SAML assertion for the
 // given request and assigns it to req.Assertion.
+//
+// If the request names an AttributeConsumingServiceIndex, it releases only
+// the attributes that the named AttributeConsumingService asks for, with
+// the names, formats and values it lists. An index that the metadata does
+// not list is an error matching *StatusError, with StatusRequester and
+// StatusRequestUnsupported. Without an index, DefaultAssertionMaker keeps
+// its historical behavior: it uses the default AttributeConsumingService
+// and also releases the Session's usual attributes.
 type DefaultAssertionMaker struct {
 }
 
@@ -1516,7 +1588,10 @@ func (DefaultAssertionMaker) MakeAssertion(req *IdpAuthnRequest, session *Sessio
 
 	attributes := []Attribute{}
 
-	attributeConsumingService := defaultAttributeConsumingService(req.SPSSODescriptor)
+	attributeConsumingService, requestedOnly, err := req.attributeConsumingService()
+	if err != nil {
+		return err
+	}
 
 	for _, requestedAttribute := range attributeConsumingService.RequestedAttributes {
 		// "If no NameFormat value is provided, the identifier
@@ -1705,6 +1780,12 @@ func (DefaultAssertionMaker) MakeAssertion(req *IdpAuthnRequest, session *Sessio
 				},
 			},
 		})
+	}
+
+	if requestedOnly {
+		attributes = FilterAttributes(attributeConsumingService.RequestedAttributes, attributes)
+		auditAttributeRelease(req.IDP, req.ServiceProviderMetadata, req.Request.AttributeConsumingServiceIndex,
+			attributeConsumingService.RequestedAttributes, attributes)
 	}
 
 	// Allow for some clock skew at the start of the validity period using

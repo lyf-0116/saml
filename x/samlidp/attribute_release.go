@@ -5,11 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/crewjam/saml"
-	"github.com/crewjam/saml/attrname"
 )
 
 // ErrUnknownAttributeConsumingService matches the error of a request whose
@@ -61,30 +59,15 @@ func (c *Config) RequestedAttributes(ctx context.Context, req *AuthnRequest) ([]
 // AttributeConsumingService of d, of service provider entityID, that
 // index names, or of its default one if index is empty.
 func requestedAttributes(d *saml.SPSSODescriptor, entityID, index string) ([]saml.RequestedAttribute, error) {
-	services := d.AttributeConsumingServices
-	var service *saml.AttributeConsumingService
-	if index == "" {
-		service = defaultAttributeConsumingService(services)
-	} else {
-		// The index is an xs:unsignedShort (saml-core §3.4.1), whose
-		// whitespace is collapsed, and which may have a leading "+".
-		n, err := strconv.ParseUint(strings.TrimPrefix(strings.Trim(index, " \t\r\n"), "+"), 10, 16)
-		if err == nil {
-			for i := range services {
-				if services[i].Index == int(n) {
-					service = &services[i]
-					break
-				}
-			}
-		}
-		if service == nil {
+	service, err := saml.SelectAttributeConsumingService(d, entityID, index)
+	if err != nil {
+		var statusErr *saml.StatusError
+		if errors.As(err, &statusErr) {
 			return nil, fmt.Errorf("samlidp: service provider %q has no attribute consuming service with index %q: %w: %w",
-				entityID, index, ErrUnknownAttributeConsumingService, &saml.StatusError{
-					TopLevel:    saml.StatusRequester,
-					SecondLevel: saml.StatusRequestUnsupported,
-					Message:     "the requested attribute consuming service is not in the service provider's metadata",
-				})
+				entityID, index, ErrUnknownAttributeConsumingService, statusErr)
 		}
+		return nil, fmt.Errorf("samlidp: service provider %q has no attribute consuming service with index %q: %w: %w",
+			entityID, index, ErrUnknownAttributeConsumingService, err)
 	}
 	if service == nil {
 		return nil, nil
@@ -99,20 +82,6 @@ func requestedAttributes(d *saml.SPSSODescriptor, entityID, index string) ([]sam
 		}
 	}
 	return out, nil
-}
-
-// defaultAttributeConsumingService returns the first of services marked
-// isDefault="true", else the first, else nil (saml-metadata §2.4.4.1).
-func defaultAttributeConsumingService(services []saml.AttributeConsumingService) *saml.AttributeConsumingService {
-	for i := range services {
-		if services[i].IsDefault != nil && *services[i].IsDefault {
-			return &services[i]
-		}
-	}
-	if len(services) > 0 {
-		return &services[0]
-	}
-	return nil
 }
 
 // ReleaseRequestedAttributesOnly makes Response release, of the Subject's
@@ -130,6 +99,33 @@ func defaultAttributeConsumingService(services []saml.AttributeConsumingService)
 // WithAssertion adds are not filtered; it sees those that are released.
 func ReleaseRequestedAttributesOnly() ResponseOption {
 	return responseOptionFunc(func(o *responseOptions) { o.requestedOnly = true })
+}
+
+// auditAttributeRelease logs which attributes Response released for a
+// selected AttributeConsumingService. It names attributes, never their
+// values.
+func auditAttributeRelease(idp *saml.IdentityProvider, serviceProvider, index string, requested []saml.RequestedAttribute, attrs []Attribute) {
+	if idp == nil || idp.Logger == nil {
+		return
+	}
+	idp.Logger.Printf("samlidp: attribute release to %q for attribute consuming service %q: requested [%s], released [%s]",
+		serviceProvider, index, attributeReleaseRequestedNames(requested), attributeReleaseReleasedNames(attrs))
+}
+
+func attributeReleaseRequestedNames(requested []saml.RequestedAttribute) string {
+	names := make([]string, len(requested))
+	for i := range requested {
+		names[i] = requested[i].Name
+	}
+	return strings.Join(names, ", ")
+}
+
+func attributeReleaseReleasedNames(attrs []Attribute) string {
+	names := make([]string, len(attrs))
+	for i := range attrs {
+		names[i] = attrs[i].Name
+	}
+	return strings.Join(names, ", ")
 }
 
 // FilterAttributes returns those of attrs that one of requested asks for,
@@ -150,69 +146,39 @@ func ReleaseRequestedAttributesOnly() ResponseOption {
 // none asks for every value. If several RequestedAttributes ask for an
 // attribute, it keeps the values that any of them asks for.
 func FilterAttributes(requested []saml.RequestedAttribute, attrs []Attribute) []Attribute {
-	var out []Attribute
-	for _, attr := range attrs {
-		if released, ok := filterAttribute(requested, attr); ok {
-			out = append(out, released)
+	in := make([]saml.Attribute, len(attrs))
+	for i, attr := range attrs {
+		in[i] = saml.Attribute{
+			Name:         attr.Name,
+			NameFormat:   attr.NameFormat,
+			FriendlyName: attr.FriendlyName,
+		}
+		if attr.Values != nil {
+			in[i].Values = make([]saml.AttributeValue, len(attr.Values))
+			for j, v := range attr.Values {
+				in[i].Values[j] = saml.AttributeValue{Type: "xs:string", Value: v}
+			}
 		}
 	}
-	return out
-}
-
-// filterAttribute returns attr with the values that requested asks for,
-// and whether requested asks for attr at all with those values.
-func filterAttribute(requested []saml.RequestedAttribute, attr Attribute) (Attribute, bool) {
-	asked, anyValue := false, false
-	allowed := map[string]bool{}
-	for i := range requested {
-		ra := &requested[i]
-		if !requestedAttributeMatches(ra, attr) {
-			continue
+	out := saml.FilterAttributes(requested, in)
+	if out == nil {
+		return nil
+	}
+	attrs = make([]Attribute, len(out))
+	for i, attr := range out {
+		attrs[i] = Attribute{
+			Name:         attr.Name,
+			NameFormat:   attr.NameFormat,
+			FriendlyName: attr.FriendlyName,
 		}
-		asked = true
-		if len(ra.Values) == 0 {
-			anyValue = true
-		}
-		for _, v := range ra.Values {
-			allowed[v.Value] = true
+		if attr.Values != nil {
+			attrs[i].Values = make([]string, len(attr.Values))
+			for j, v := range attr.Values {
+				attrs[i].Values[j] = v.Value
+			}
 		}
 	}
-	switch {
-	case !asked:
-		return Attribute{}, false
-	case anyValue:
-		return attr, true
-	}
-	var values []string
-	for _, v := range attr.Values {
-		if allowed[v] {
-			values = append(values, v)
-		}
-	}
-	if len(values) == 0 {
-		return Attribute{}, false
-	}
-	attr.Values = values
-	return attr, true
-}
-
-// requestedAttributeMatches reports whether ra asks for attr, by Name and
-// NameFormat, regardless of values.
-func requestedAttributeMatches(ra *saml.RequestedAttribute, attr Attribute) bool {
-	if ra.Name != attr.Name {
-		return false
-	}
-	want := nameFormat(ra.NameFormat)
-	return want == attrname.FormatUnspecified || want == nameFormat(attr.NameFormat)
-}
-
-// nameFormat returns format, or the unspecified NameFormat if it is empty
-// (saml-core §2.7.3.1).
-func nameFormat(format string) string {
-	if format == "" {
-		return attrname.FormatUnspecified
-	}
-	return format
+	return attrs
 }
 
 // MissingRequiredAttributes returns those of requested marked
@@ -233,7 +199,7 @@ func MissingRequiredAttributes(requested []saml.RequestedAttribute, attrs []Attr
 		}
 		found := false
 		for _, attr := range attrs {
-			if _, ok := filterAttribute([]saml.RequestedAttribute{ra}, attr); ok {
+			if len(FilterAttributes([]saml.RequestedAttribute{ra}, []Attribute{attr})) > 0 {
 				found = true
 				break
 			}
